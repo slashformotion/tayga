@@ -1,0 +1,5 @@
+# This environment's rustup toolchain ships a `gcc-ld/ld.lld` wrapper that
+# references a stale nix store path, so the bundled lld is unusable here.
+# Fall back to the system cc/GNU ld.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "linker-features=-lld"]

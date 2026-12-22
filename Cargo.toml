@@ -1,0 +1,11 @@
+# Cargo workspace for the Rust port (`tayga-rs/`).
+#
+# Having the workspace manifest at the repository root lets rust-analyzer
+# discover and index the Rust project when the repo root is opened.  The C
+# build (GNU make) is unaffected.
+#
+# Note: building from the workspace root puts `target/` here instead of
+# `tayga-rs/target`; see `.gitignore`.
+[workspace]
+members = ["tayga-rs"]
+resolver = "2"

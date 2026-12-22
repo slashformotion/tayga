@@ -303,15 +303,19 @@ class test_env:
         ipr.link("set", index=tun_index, mtu=self.mtu)
         ipr.addr("add", index=tun_index, address=str(self.test_sys_ipv4), mask=24)
         ipr.addr("add", index=tun_index, address=str(self.test_sys_ipv6), mask=64)
-        ipr.route("add",dst="default",oif=tun_index)
-        ipr.route("add",dst="::/0",oif=tun_index,family=socket.AF_INET6)
+        # pyroute2 >= 0.9 rejects dst="default" with EOPNOTSUPP; use
+        # iproute2 for the default routes, which is version-independent.
+        subprocess.run(["ip", "route", "add", "default", "dev", "tun0"], check=True)
+        subprocess.run(["ip", "-6", "route", "add", "::/0", "dev", "tun0"], check=True)
         self.tun = tun
 
 
     def __init__(self,test_name):
         #These are the default values for the test environment
         self.debug = False
-        self.tayga_bin = "./tayga"
+        # TAYGA_BIN overrides the binary under test (used by the Rust port
+        # for side-by-side parity runs)
+        self.tayga_bin = os.environ.get("TAYGA_BIN", "./tayga")
         self.mtu = 1500
         self.tayga_pool4 = ipaddress.ip_network("172.16.0.0/24")
         self.tayga_prefix = ipaddress.ip_network("3fff:6464::/96")

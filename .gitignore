@@ -21,3 +21,9 @@ unit_conffile.conf
 unit_nat64
 unit_nat64.conf
 tayga.map
+
+# Rust workspace (builds from the workspace root place target/ here)
+/target/
+Cargo.locktayga-rs/cdiff/dump_nat64
+cdiff_scenario.conf
+crash-*.bin
