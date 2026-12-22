@@ -9,7 +9,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use netlink_packet_route::link::LinkFlags;
-use tayga_rs::netlink::{build_addr_modify, build_route_dev, build_set_if_flags};
+use tayga_rs::netlink::{build_addr_modify, build_route_dev, build_set_if_flags, parse_reply};
 
 /// Zero out `nlmsg_pid` for comparison.
 fn mask_pid(buf: &mut [u8]) {
@@ -206,4 +206,67 @@ fn roundtrip_parse() {
             .expect("round trip parse");
         assert_eq!(parsed, msg, "round trip mismatch");
     }
+}
+
+/// Hand-built ACK reply (kernel `NLMSG_ERROR` with error code 0): 16-byte
+/// netlink header + 4-byte error + 16-byte embedded original header.
+#[test]
+fn reply_ack_is_ok() {
+    let ack: &[u8] = &[
+        0x24, 0x00, 0x00, 0x00, // nlmsg_len = 36
+        0x02, 0x00, // nlmsg_type = NLMSG_ERROR
+        0x00, 0x00, // nlmsg_flags
+        0x00, 0x00, 0x00, 0x00, // nlmsg_seq
+        0x00, 0x00, 0x00, 0x00, // nlmsg_pid
+        0x00, 0x00, 0x00, 0x00, // error = 0 -> ACK
+        // embedded original nlmsghdr (contents don't matter for an ACK)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    parse_reply(ack).expect("ACK must parse as success");
+}
+
+/// Same shape, but with a non-zero error code: must surface as the
+/// corresponding OS error.
+#[test]
+fn reply_error_maps_to_io_error() {
+    let mut reply: Vec<u8> = vec![
+        0x24, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, //
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff,
+        0xff, // error = -1 (EPERM)
+    ];
+    reply.extend_from_slice(&[0u8; 16]); // embedded original header
+    let err = parse_reply(&reply).expect_err("error reply must fail");
+    assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+}
+
+/// A real reply captured from the kernel (RTM_NEWADDR on a nonexistent
+/// ifindex, unprivileged): 60-byte NLMSG_ERROR embedding the 40-byte
+/// original request.  Locks in the live-kernel reply shape.
+#[test]
+fn reply_kernel_captured_error() {
+    let raw: &[u8] = &[
+        0x3c, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, //
+        0x00, 0x00, 0x00, 0x00, 0x91, 0xba, 0x02, 0x00, 0xff, 0xff, 0xff,
+        0xff, // error = -1 (EPERM)
+        0x28, 0x00, 0x00, 0x00, // embedded: original nlmsg_len = 40
+        0x14, 0x00, 0x05, 0x05, // type RTM_NEWADDR(20), flags REQUEST|ACK|CREATE|REPLACE
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // seq/pid
+        0x02, 0x18, 0x00, 0x0f, 0x27, 0x00, 0x00,
+        0x00, // AF_INET, /24, scope, ifindex 9999, pad
+        0x08, 0x00, 0x01, 0x00, 0xc0, 0x00, 0x02, 0x05, // IFA_ADDRESS 192.0.2.5
+        0x08, 0x00, 0x02, 0x00, 0xc0, 0x00, 0x02, 0x05, // IFA_LOCAL 192.0.2.5
+    ];
+    let err = parse_reply(raw).expect_err("error reply must fail");
+    assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+}
+
+/// Regression for the bug found by the e2e topology VM test: a reply read
+/// through a fully-initialized buffer yields a zero-filled region, which
+/// used to be fed to the parser (nlmsg_len == 0).  It must produce a clean
+/// parse error, not a panic or a bogus success.
+#[test]
+fn reply_zero_filled_is_rejected() {
+    let err = parse_reply(&[0u8; 36]).expect_err("zero-filled reply must be rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 }

@@ -137,18 +137,13 @@ fn serialize(msg: &mut NetlinkMessage<RouteNetlinkMessage>) -> Vec<u8> {
     buf
 }
 
-/// Send a request on a fresh `NETLINK_ROUTE` socket and wait for the ACK,
-/// the combined equivalent of the C `send` + `netlink_wait_for_ack`.
-fn send_and_wait(mut msg: NetlinkMessage<RouteNetlinkMessage>) -> std::io::Result<()> {
-    use netlink_sys::{protocols::NETLINK_ROUTE, Socket};
-
-    let buf = serialize(&mut msg);
-    let socket = Socket::new(NETLINK_ROUTE)?;
-    socket.send(&buf, 0)?;
-
-    let mut reply = vec![0u8; 4096];
-    let len = socket.recv(&mut reply, 0)?;
-    let parsed = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&reply[..len])
+/// Interpret a netlink reply: an ACK (an `NLMSG_ERROR` message with a zero
+/// error code) is success, a non-zero error code maps to the corresponding
+/// `io::Error`, and anything else is unexpected.  Split out of
+/// `send_and_wait` so it can be unit-tested (`pub` for the integration
+/// tests only -- not meant as public API).
+pub fn parse_reply(reply: &[u8]) -> std::io::Result<()> {
+    let parsed = NetlinkMessage::<RouteNetlinkMessage>::deserialize(reply)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     match parsed.payload {
         // In netlink-packet-core, an ACK is an Error message with a zero
@@ -170,6 +165,28 @@ fn send_and_wait(mut msg: NetlinkMessage<RouteNetlinkMessage>) -> std::io::Resul
             "netlink: unexpected response",
         )),
     }
+}
+
+/// Send a request on a fresh `NETLINK_ROUTE` socket and wait for the ACK,
+/// the combined equivalent of the C `send` + `netlink_wait_for_ack`.
+fn send_and_wait(mut msg: NetlinkMessage<RouteNetlinkMessage>) -> std::io::Result<()> {
+    use netlink_sys::{protocols::NETLINK_ROUTE, Socket};
+
+    let buf = serialize(&mut msg);
+    let socket = Socket::new(NETLINK_ROUTE)?;
+    socket.send(&buf, 0)?;
+
+    // NOTE: `Socket::recv` takes a `bytes::BufMut` and writes into the
+    // buffer's *spare capacity* (starting at `len`), advancing `len` by the
+    // byte count.  A fully-initialized `vec![0; N]` has no spare capacity,
+    // so the crate would grow the vec and the reply would land at offset N
+    // -- reading `reply[..len]` then yields zeros and the parse fails with
+    // "length field says 0" (found by the e2e topology VM test; the
+    // kernel's reply itself was fine).  An empty vec with reserved capacity
+    // makes the reply land at offset 0.
+    let mut reply = Vec::with_capacity(4096);
+    let len = socket.recv(&mut reply, 0)?;
+    parse_reply(&reply[..len])
 }
 
 /// Port of `netlink_set_if_flags` (tun.c).

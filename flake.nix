@@ -8,6 +8,11 @@
 #                        Python/Scapy integration suite inside a QEMU VM,
 #                        first against the C binary (baseline) and then
 #                        against the Rust port, comparing both runs.
+#   checks.tayga-e2e-topology[-c] -- a three-VM end-to-end topology test:
+#                        a v6-only client behind a tayga NAT64 router,
+#                        against a dual-stack "internet" upstream.  Run
+#                        against the Rust port (-topology) and the C
+#                        binary (-topology-c).
 #
 # The VM test needs a locked flake (nix flake lock) and KVM acceleration
 # on the host (auto-falls back to TCG otherwise, just slower).
@@ -91,6 +96,16 @@
       checks = forAllSystems (pkgs: rec {
         tayga-parity-suite = import ./nix/parity-vm-test.nix {
           inherit pkgs self;
+        };
+        # Three-VM end-to-end topology: v6-only client <-> tayga router <->
+        # dual-stack upstream, against the Rust port and the C baseline.
+        tayga-e2e-topology = import ./nix/e2e-vm-test.nix {
+          inherit pkgs self;
+          rust = true;
+        };
+        tayga-e2e-topology-c = import ./nix/e2e-vm-test.nix {
+          inherit pkgs self;
+          rust = false;
         };
         # Cheap smoke: the Rust binary must build and answer --version.
         tayga-rs-builds = self.packages.${pkgs.system}.tayga-rs;
