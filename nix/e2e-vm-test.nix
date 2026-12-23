@@ -27,12 +27,19 @@
   pkgs,
   self,
   rust ? true,
+  # perf=true turns the correctness test into a throughput benchmark: 4
+  # vCPUs and iperf3 runs (direct v6 baseline vs through NAT64, both
+  # directions).  Useful for a coarse C-vs-Rust comparison and as a load
+  # test of the stateful path -- not microbenchmark-grade (the virtual
+  # netdev/tun ceiling and VM noise dominate).
+  perf ? false,
 }:
 
 let
   taygaPkg =
     if rust then self.packages.${pkgs.system}.tayga-rs else self.packages.${pkgs.system}.tayga;
   bin = if rust then "tayga-rs" else "tayga";
+  testName = if perf then "tayga-perf-${bin}" else "tayga-e2e-topology-${bin}";
 
   # Dual-stack upstream: HTTP on v4 :8000, HTTP on v6 :8001, UDP echo on
   # v4 :9000.  Writes a readiness marker the test script waits for.
@@ -122,7 +129,7 @@ in
 pkgs.testers.nixosTest (
   { lib, ... }:
   {
-    name = "tayga-e2e-topology-${bin}";
+    name = testName;
     meta = {
       maintainers = [ ];
       timeout = 480;
@@ -132,10 +139,12 @@ pkgs.testers.nixosTest (
       client = {
         imports = [ ];
         virtualisation.vlans = [ 1 ];
+        virtualisation.cores = if perf then 4 else 1;
         networking.firewall.enable = false;
         networking.useDHCP = false;
         # v6-only: no IPv4 addresses anywhere
         networking.interfaces.eth1 = {
+          mtu = lib.mkIf perf 9000;
           ipv4.addresses = lib.mkForce [ ];
           ipv6.addresses = [
             {
@@ -161,7 +170,7 @@ pkgs.testers.nixosTest (
           iputils
           python3
           tcpdump
-        ];
+        ] ++ pkgs.lib.optionals perf [ iperf3 ];
         environment.etc."udp_probe.py".source = udpProbe;
         # v6-only web server, target of the v4-initiated test
         systemd.services.client-web = {
@@ -182,10 +191,12 @@ pkgs.testers.nixosTest (
           1
           2
         ];
+        virtualisation.cores = if perf then 4 else 1;
         boot.kernelModules = [ "tun" ];
         networking.firewall.enable = false;
         networking.useDHCP = false;
         networking.interfaces.eth1 = {
+          mtu = lib.mkIf perf 9000;
           ipv4.addresses = lib.mkForce [ ];
           ipv6.addresses = [
             {
@@ -195,6 +206,7 @@ pkgs.testers.nixosTest (
           ];
         };
         networking.interfaces.eth2 = {
+          mtu = lib.mkIf perf 9000;
           ipv4.addresses = [
             {
               address = "192.0.2.2";
@@ -212,6 +224,7 @@ pkgs.testers.nixosTest (
           "net.ipv4.ip_forward" = 1;
           "net.ipv6.conf.all.forwarding" = 1;
         };
+        environment.systemPackages = pkgs.lib.optionals perf [ pkgs.iproute2 ];
         environment.etc."tayga.conf".source = taygaConf;
         systemd.services.tayga = {
           description = "TAYGA NAT64 router (${bin})";
@@ -226,13 +239,19 @@ pkgs.testers.nixosTest (
           ];
           serviceConfig = {
             Type = "simple";
-            ExecStartPre = [
-              "${pkgs.coreutils}/bin/install -d /var/lib/tayga"
-              # tayga requires the tun device to pre-exist (mirrors the C:
-              # tun_setup looks it up with if_nametoindex), so create it
-              # persistently first, like the upstream test suite does.
-              "${taygaPkg}/bin/${bin} -c /etc/tayga.conf --mktun"
-            ];
+            ExecStartPre =
+              [
+                "${pkgs.coreutils}/bin/install -d /var/lib/tayga"
+                # tayga requires the tun device to pre-exist (mirrors the C:
+                # tun_setup looks it up with if_nametoindex), so create it
+                # persistently first, like the upstream test suite does.
+                "${taygaPkg}/bin/${bin} -c /etc/tayga.conf --mktun"
+              ]
+              ++ pkgs.lib.optionals perf [
+                # tayga adopts the tun device's MTU (gcfg.mtu = ifr_mtu), so
+                # in the perf profile raise it to match the jumbo eth links
+                "${pkgs.iproute2}/bin/ip link set nat64 mtu 9000"
+              ];
             ExecStart = "${taygaPkg}/bin/${bin} -c /etc/tayga.conf -d";
             ExecStopPost = "-${taygaPkg}/bin/${bin} -c /etc/tayga.conf --rmtun";
             Restart = "on-failure";
@@ -243,9 +262,11 @@ pkgs.testers.nixosTest (
 
       internet = {
         virtualisation.vlans = [ 2 ];
+        virtualisation.cores = if perf then 4 else 1;
         networking.firewall.enable = false;
         networking.useDHCP = false;
         networking.interfaces.eth1 = {
+          mtu = lib.mkIf perf 9000;
           ipv4.addresses = [
             {
               address = "192.0.2.1";
@@ -285,7 +306,7 @@ pkgs.testers.nixosTest (
         environment.systemPackages = with pkgs; [
           curl
           tcpdump
-        ];
+        ] ++ pkgs.lib.optionals perf [ iperf3 ];
         systemd.services.upstream = {
           description = "Dual-stack test upstream (HTTP v4/v6 + UDP echo v4)";
           wantedBy = [ "multi-user.target" ];
@@ -364,6 +385,34 @@ pkgs.testers.nixosTest (
       internet.succeed("curl -fsS http://192.168.255.10:8002/hello | grep -q tayga-e2e-client")
 
       # translator stayed healthy through all of it
+      tayga.succeed("systemctl is-active tayga.service")
+    '' + lib.optionalString perf ''
+
+      # ---- iperf3 throughput (perf variant) -----------------------------
+      # Baseline = direct v6 through the router (no translation); the NAT64
+      # runs exercise the stateful translation path in both directions.
+      internet.succeed("iperf3 -s -D")
+
+      import json
+
+      def gbit(addr_and_args):
+          out = client.succeed("iperf3 -c " + addr_and_args + " -t 5 -J")
+          res = json.loads(out)
+          end = res["end"]
+          return end.get("sum_received", end["sum_sent"])["bits_per_second"] / 1e9
+
+      for run in (1, 2):
+          v6 = gbit("2001:db8:bb::1")
+          nat64 = gbit("64:ff9b::c000:201")
+          v6_r = gbit("2001:db8:bb::1 -R")
+          nat64_r = gbit("64:ff9b::c000:201 -R")
+          client.log(
+              "run {}: direct-v6 6->4 {:.3f} Gbit/s | NAT64 6->4 {:.3f} Gbit/s "
+              "| direct-v6 4->6 {:.3f} Gbit/s | NAT64 4->6 {:.3f} Gbit/s".format(
+                  run, v6, nat64, v6_r, nat64_r
+              )
+          )
+
       tayga.succeed("systemctl is-active tayga.service")
     '';
   }

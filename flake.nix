@@ -107,6 +107,18 @@
           inherit pkgs self;
           rust = false;
         };
+        # Same topology with 4 vCPUs and iperf3: coarse C-vs-Rust throughput
+        # comparison and a load test of the stateful NAT64 path.
+        tayga-perf = import ./nix/e2e-vm-test.nix {
+          inherit pkgs self;
+          rust = true;
+          perf = true;
+        };
+        tayga-perf-c = import ./nix/e2e-vm-test.nix {
+          inherit pkgs self;
+          rust = false;
+          perf = true;
+        };
         # Cheap smoke: the Rust binary must build and answer --version.
         tayga-rs-builds = self.packages.${pkgs.system}.tayga-rs;
         default = tayga-parity-suite;

@@ -435,3 +435,23 @@ candidate upstream improvements):
     mirrored 6→4 check for proto 1 likewise).  Copying protocol 58 into an
     IPv6 next-header field would create a bogus ICMPv6 packet, so the drop
     is the defensible reading -- but it is a literal-MUST deviation.
+
+
+## Bug found in the port itself (post-parity, by the e2e topology VM test)
+
+**PORT-BUG-001 -- netlink replies were read from the wrong buffer offset.**
+`send_and_wait` (`tayga-rs/src/netlink.rs`) passed a fully-initialized
+`vec![0u8; 4096]` to `netlink-sys`'s `Socket::recv`, which takes a
+`bytes::BufMut` and writes into the buffer's *spare capacity* (starting at
+`len`), then advances `len` by the byte count.  The kernel's valid reply
+therefore landed at offset 4096 while the code parsed `reply[..len]` --
+the zero-filled prefix -- and failed with `length field says 0 but netlink
+packets are at least 36 bytes`.  Every tun-setup netlink operation
+(`tun-up`, `tun-ip`, `tun-route` -- bringing the interface up, assigning
+addresses, installing the prefix/pool routes) failed at startup.  Not
+caught earlier because no prior run configured those directives: the
+phase-6 host run and the upstream suite never exercised the netlink reply
+path, and the golden-byte tests only verified request bytes.  Fix: hand
+the socket a `Vec::with_capacity(4096)`; `parse_reply()` was split out and
+is covered by four regression tests, including a real 60-byte kernel
+NLMSG_ERROR reply captured by `tayga-rs/examples/nl_probe.rs`.
